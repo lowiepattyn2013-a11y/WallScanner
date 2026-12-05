@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fotowand-scanner</title>
+<style>
+  /* Warme beige kleuren: hier kan je ze makkelijk aanpassen */
+  :root { --bg: #f4eadb; --kaart: #fffaf0; --rand: #d6bf9b; --tekst: #3b2a1a; --knop: #ead8b8; --accent: #8b5e34; --gevaar: #a33b2a; }
+  body { background: var(--bg); color: var(--tekst); font-family: Arial, sans-serif; font-size: 20px; margin: 0 auto; padding: 16px; max-width: 600px; }
+  h1 { font-size: 26px; }
+  h2 { font-size: 22px; margin: 0 0 8px; }
+  .kaart { background: var(--kaart); border: 2px solid var(--rand); border-radius: 16px; padding: 14px; margin: 14px 0; }
+  .info { margin: 8px 0; }
+  .vraag { margin: 8px 0; font-weight: bold; }
+  button { display: block; width: 100%; font-size: 22px; padding: 18px; margin: 10px 0; border: 2px solid var(--accent); border-radius: 14px; background: var(--knop); color: var(--tekst); }
+  button.hoofd { background: var(--accent); color: #fff; }
+  button.gevaar { background: var(--gevaar); border-color: var(--gevaar); color: #fff; }
+  #status { font-size: 22px; font-weight: bold; }
+  #score { font-size: 14px; color: #6b5640; }
+  input[type=file] { display: none; }
+  .voorbeeld { display: block; width: 100%; max-height: 220px; object-fit: contain; border-radius: 10px; background: #f0e3cc; }
+
+  /* Overzicht van opgeslagen kaders */
+  #overzicht { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .thumb { display: block; width: 100%; border-radius: 10px; border: 3px solid var(--rand); }
+  .thumb.open { border-color: var(--accent); }
+  .klein { font-size: 15px; margin: 4px 0; }
+
+  /* Camera + video's erbovenop */
+  #camBox { display: none; position: relative; overflow: hidden; border-radius: 12px; }
+  #cam { display: block; width: 100%; }
+  /* Elke video heeft geen rand en geen zwarte balken (object-fit: cover vult het foto-vlak helemaal).
+     Positie, grootte en kanteling worden door het script via 'transform' gezet. */
+  .ov { display: none; position: absolute; left: 0; top: 0; transform-origin: 0 0;
+        border: 0; background: transparent; object-fit: cover; pointer-events: none; }
+</style>
+</head>
+<body>
+
+<h1>Fotowand-scanner</h1>
+
+<div class="kaart">
+  <h2>Stap 1: Kaders</h2>
+  <button class="hoofd" id="btnNieuw">Maak nieuw kader aan</button>
+  <div id="nieuw"></div>
+  <div id="overzicht"></div>
+</div>
+
+<div class="kaart">
+  <h2>Stap 2: Scannen</h2>
+  <button class="hoofd" id="btnScan">Start scanner</button>
+  <button id="btnGeluid" style="display:none">Geluid aan</button>
+</div>
+
+<div class="kaart" id="status">Klaar. Maak eerst een kader aan.</div>
+
+<div id="camBox">
+  <video id="cam" playsinline muted autoplay></video>
+</div>
+<p id="score"></p>
+<canvas id="work" style="display:none"></canvas>
+<input type="file" id="inFoto" accept="image/*">
+<input type="file" id="inVideo" accept="video/*">
+
+<!-- Beeldherkenning (OpenCV.js, wordt van internet geladen) -->
+<script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+
+<script>
+/* ---------- Instellingen (om te testen aan te passen) ---------- */
+const MIN_PUNTEN = 12;      // aantal overeenkomende punten nodig om een foto te herkennen (lager = gevoeliger)
+const VERLIES_FRAMES = 6;   // zoveel mislukte beelden na elkaar = foto is uit beeld, video stopt
+const VIDEO_HERHALEN = true;// video blijft herhalen zolang de foto in beeld is
+const FRAME_BREEDTE = 480;  // camerabeeld wordt hiernaartoe verkleind voor de analyse
+const REF_BREEDTE = 480;    // referentiefoto's ook
+const RATIO = 0.75;         // strengheid van het punten-vergelijken (lager = strenger)
+const GLADHEID = 0.4;       // 0 tot 1: hoger = video volgt sneller, lager = rustiger beeld
+const DODE_ZONE = 2;        // kleine bewegingen (in beeldpunten) negeren: de video blijft dan stil staan
+const ZOEK_PER_RONDE = 3;   // hoeveel nog niet gevonden foto's per beeld gecontroleerd worden
+
+/* ---------- Hulpfuncties ---------- */
+const $ = id => document.getElementById(id);
+function status(tekst) { $('status').textContent = tekst; }
+
+let kaders = [];   // alle opgeslagen kaders (foto + video)
+let nieuw = null;  // het kader dat je nu aan het maken bent
+let openId = null; // kader waarvan de "Verwijderen"-knop open staat
+
+/* ---------- Opslag (IndexedDB) ---------- */
+function openDb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('fotowand', 2);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('kaders')) r.result.createObjectStore('kaders', { keyPath: 'id' }); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function dbDoe(modus, fn) {
+  const db = await openDb();
+  return new Promise((res, rej) => {
+    const t = db.transaction('kaders', modus);
+    const q = fn(t.objectStore('kaders'));
+    t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error);
+  });
+}
+const dbAlle = () => dbDoe('readonly', s => s.getAll());
+const dbPut = rec => dbDoe('readwrite', s => s.put(rec));
+const dbDel = id => dbDoe('readwrite', s => s.delete(id));
+
+// Vingerafdruk van een bestand: zo herkennen we dezelfde foto als je ze opnieuw kiest
+async function hashBlob(b) {
+  const buf = new Uint8Array(await b.arrayBuffer());
+  let h1 = 0x811c9dc5, h2 = 7;
+  for (let i = 0; i < buf.length; i++) {
+    h1 = Math.imul(h1 ^ buf[i], 16777619);
+    h2 = (Math.imul(h2, 31) + buf[i]) | 0;
+  }
+  return b.size + '-' + (h1 >>> 0).toString(16) + '-' + (h2 >>> 0).toString(16);
+}
+
+/* ---------- Kaders beheren ---------- */
+function maakKader(rec) {
+  return { id: rec.id, hash: rec.hash, fotoBlob: rec.foto, videoBlob: rec.video,
+    fotoUrl: URL.createObjectURL(rec.foto), videoUrl: URL.createObjectURL(rec.video),
+    klaar: false, bezig: false, fout: '', desc: null, pts: [], rw: 0, rh: 0,
+    vid: null, zichtbaar: false, missers: 0, glad: null };
+}
+function ruimOp(k) {
+  if (k.desc) { k.desc.delete(); k.desc = null; }
+  if (k.vid) { k.vid.pause(); k.vid.remove(); k.vid = null; }
+  URL.revokeObjectURL(k.fotoUrl); URL.revokeObjectURL(k.videoUrl);
+}
+async function verwijder(k) {
+  try { await dbDel(k.id); } catch (e) { /* negeren */ }
+  ruimOp(k);
+  kaders = kaders.filter(x => x !== k);
+  openId = null;
+  tekenOverzicht();
+  status('Kader verwijderd.');
+  laatsteN = -1; meldStand();
+}
+
+/* ---------- Stap 1: nieuw kader aanmaken ---------- */
+function sluitNieuw(melding) {
+  if (nieuw && nieuw.fotoUrl) URL.revokeObjectURL(nieuw.fotoUrl);
+  nieuw = null; tekenNieuw();
+  if (melding) status(melding);
+}
+function tekenNieuw() {
+  const d = $('nieuw'); d.innerHTML = '';
+  if (!nieuw) return;
+  const kaart = document.createElement('div'); kaart.className = 'kaart';
+  const knop = (tekst, klasse, fn) => { const b = document.createElement('button'); b.textContent = tekst; b.className = klasse; b.onclick = fn; kaart.appendChild(b); };
+  const tekst = (t, klasse) => { const p = document.createElement('p'); p.className = klasse; p.textContent = t; kaart.appendChild(p); };
+  if (!nieuw.foto) {
+    knop('Kies foto', '', () => $('inFoto').click());
+  } else {
+    const im = document.createElement('img'); im.className = 'voorbeeld'; im.src = nieuw.fotoUrl; kaart.appendChild(im);
+    if (!nieuw.video) {
+      knop('Link video', '', () => $('inVideo').click());
+    } else if (!nieuw.vraag) {
+      tekst('Video gekozen ✔', 'info');
+      knop('Opslaan', 'hoofd', opslaan);
+      knop('Niet opslaan', '', () => sluitNieuw('Niet opgeslagen.'));
+    } else {
+      tekst('Bent u zeker dat u je bestaande foto wil wijzigen?', 'vraag');
+      knop('Ja', 'hoofd', bewaar);
+      knop('Nee', '', () => sluitNieuw('Niets gewijzigd.'));
+    }
+  }
+  d.appendChild(kaart);
+}
+$('btnNieuw').onclick = () => { sluitNieuw(); nieuw = { foto: null, video: null, fotoUrl: '', vraag: false, hash: '', bestaand: null }; tekenNieuw(); };
+$('inFoto').onchange = e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f || !nieuw) return;
+  nieuw.foto = f; nieuw.fotoUrl = URL.createObjectURL(f); tekenNieuw();
+};
+$('inVideo').onchange = e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f || !nieuw) return;
+  nieuw.video = f; tekenNieuw();
+};
+
+// Opslaan: bestaat deze foto al? Dan eerst vragen of je het bestaande kader wil wijzigen.
+async function opslaan() {
+  nieuw.hash = await hashBlob(nieuw.foto);
+  const b = kaders.find(k => k.hash === nieuw.hash);
+  if (b) { nieuw.bestaand = b; nieuw.vraag = true; tekenNieuw(); }
+  else bewaar();
+}
+async function bewaar() {
+  const n = nieuw, bestaand = n.bestaand;
+  const rec = { id: bestaand ? bestaand.id : Date.now() + '-' + Math.random().toString(36).slice(2, 7), hash: n.hash, foto: n.foto, video: n.video };
+  let gelukt = true;
+  try { await dbPut(rec); } catch (e) { gelukt = false; }
+  const nk = maakKader(rec);
+  if (bestaand) { const i = kaders.indexOf(bestaand); ruimOp(bestaand); kaders[i] = nk; }
+  else kaders.push(nk);
+  sluitNieuw();
+  tekenOverzicht();
+  status(gelukt ? 'Opgeslagen.' : 'Opslaan in de browser lukt niet. Het kader werkt wel zolang je deze pagina open laat.');
+  laatsteN = -1; meldStand();
+}
+
+/* ---------- Overzicht: klik op een foto om te verwijderen ---------- */
+function tekenOverzicht() {
+  const d = $('overzicht'); d.innerHTML = '';
+  for (const k of kaders) {
+    const c = document.createElement('div');
+    const im = document.createElement('img');
+    im.src = k.fotoUrl; im.className = 'thumb' + (openId === k.id ? ' open' : '');
+    im.onclick = e => { e.stopPropagation(); openId = openId === k.id ? null : k.id; tekenOverzicht(); };
+    c.appendChild(im);
+    if (k.fout) { const p = document.createElement('p'); p.className = 'klein'; p.textContent = k.fout; c.appendChild(p); }
+    if (openId === k.id) {
+      const b = document.createElement('button'); b.className = 'gevaar'; b.textContent = 'Verwijderen';
+      b.onclick = e => { e.stopPropagation(); verwijder(k); };
+      c.appendChild(b);
+    }
+    d.appendChild(c);
+  }
+}
+// Ergens anders klikken sluit de "Verwijderen"-knop weer
+document.addEventListener('click', () => { if (openId !== null) { openId = null; tekenOverzicht(); } });
+
+(async () => { // bij het openen: opgeslagen kaders terughalen
+  try {
+    const recs = await dbAlle();
+    recs.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    kaders = recs.map(maakKader);
+    tekenOverzicht();
+    if (kaders.length) status('Je kaders staan klaar. Druk op "Start scanner".');
+  } catch (e) { /* geen opslag beschikbaar: negeren */ }
+})();
+
+/* ---------- OpenCV laden ---------- */
+function opencvKlaar() {
+  return new Promise((res, rej) => {
+    let t = 0, gevraagd = false;
+    const check = () => {
+      if (window.cv && cv.Mat) { res(); return; }
+      if (window.cv && !gevraagd && typeof cv.then === 'function') { gevraagd = true; cv.then(m => { window.cv = m; }); }
+      if (++t > 300) { rej(new Error('time-out')); return; }
+      setTimeout(check, 200);
+    };
+    check();
+  });
+}
+
+/* ---------- Herkenning ---------- */
+let orbFrame, orbRef, bf, leeg;
+const BOX_B = 300; // basisbreedte van een video-element (px), wordt door de transformatie op maat gezet
+
+// Foto voorbereiden: kenmerkende punten zoeken en een video-element klaarzetten
+async function maakReferentie(k) {
+  const img = new Image();
+  img.src = k.fotoUrl;
+  await img.decode();
+  const sc = Math.min(1, REF_BREEDTE / img.naturalWidth);
+  const w = Math.round(img.naturalWidth * sc), h = Math.round(img.naturalHeight * sc);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  const rgba = cv.imread(c), gray = new cv.Mat(), kp = new cv.KeyPointVector(), desc = new cv.Mat();
+  try {
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    orbRef.detectAndCompute(gray, leeg, kp, desc);
+    const pts = [];
+    for (let j = 0; j < kp.size(); j++) { const p = kp.get(j).pt; pts.push([p.x, p.y]); }
+    if (pts.length < MIN_PUNTEN * 2) { desc.delete(); throw new Error('weinig details'); }
+    k.desc = desc; k.pts = pts; k.rw = w; k.rh = h;
+  } finally { rgba.delete(); gray.delete(); kp.delete(); }
+  const v = document.createElement('video');
+  v.className = 'ov'; v.playsInline = true; v.loop = VIDEO_HERHALEN; v.src = k.videoUrl;
+  v.style.width = BOX_B + 'px'; v.style.height = Math.round(BOX_B * h / w) + 'px';
+  v.onerror = () => status('Een video kan niet geladen worden.');
+  $('camBox').appendChild(v);
+  k.vid = v; k.klaar = true;
+}
+const foutTekst = e => e.message === 'weinig details' ? 'Te weinig details in deze foto' : 'Foto kan niet gelezen worden';
+
+// Zoek de foto van kader k in het camerabeeld. Geeft de 4 hoeken (in camerabeeld-coördinaten) terug.
+function zoek(k, framePts, desc) {
+  if (desc.rows < 8) return null;
+  const matches = new cv.DMatchVectorVector();
+  bf.knnMatch(k.desc, desc, matches, 2);
+  const s = [], d = [];
+  for (let i = 0; i < matches.size(); i++) {
+    const m = matches.get(i);
+    if (m.size() >= 2) {
+      const m1 = m.get(0), m2 = m.get(1);
+      if (m1.distance < RATIO * m2.distance) {
+        const p = k.pts[m1.queryIdx], q = framePts[m1.trainIdx];
+        s.push(p[0], p[1]); d.push(q[0], q[1]);
+      }
+    }
+    m.delete();
+  }
+  matches.delete();
+  const n = s.length / 2;
+  if (n < MIN_PUNTEN) return { inl: n, quad: null };
+  const sm = cv.matFromArray(n, 1, cv.CV_32FC2, s), dm = cv.matFromArray(n, 1, cv.CV_32FC2, d), mask = new cv.Mat();
+  let H = null, inl = 0, quad = null;
+  try {
+    H = cv.findHomography(sm, dm, cv.RANSAC, 5.0, mask);
+    if (H && H.rows === 3) {
+      for (let i = 0; i < mask.data.length; i++) if (mask.data[i]) inl++;
+      const h = H.data64F;
+      const hoek = ([x, y]) => { const w = h[6] * x + h[7] * y + h[8]; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+      quad = [[0, 0], [k.rw, 0], [k.rw, k.rh], [0, k.rh]].map(hoek);
+    }
+  } finally { sm.delete(); dm.delete(); mask.delete(); if (H) H.delete(); }
+  if (inl < MIN_PUNTEN) return { inl, quad: null };
+  return { inl, quad };
+}
+
+// Is het een normale vierhoek (geen vreemde vorm of absurd formaat)?
+function geldig(q, W, H) {
+  if (!q || q.some(p => !isFinite(p[0]) || !isFinite(p[1]))) return false;
+  let teken = 0, opp = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+    const kr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (kr === 0) return false;
+    const t = kr > 0 ? 1 : -1;
+    if (!teken) teken = t; else if (t !== teken) return false;
+    opp += a[0] * b[1] - b[0] * a[1];
+  }
+  opp = Math.abs(opp) / 2;
+  return opp > 0.005 * W * H && opp < 4 * W * H;
+}
+
+// Rekenen: 4 punten naar 4 punten (perspectief). Geeft 8 getallen terug.
+function homografie(src, dst) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = src[i], [u, v] = dst[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  const n = 8;
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+    if (Math.abs(A[c][c]) < 1e-12) return null;
+    for (let r = c + 1; r < n; r++) {
+      const f = A[r][c] / A[c][c];
+      for (let j = c; j < n; j++) A[r][j] -= f * A[c][j];
+      b[r] -= f * b[c];
+    }
+  }
+  const h = new Array(n);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = b[r];
+    for (let j = r + 1; j < n; j++) s -= A[r][j] * h[j];
+    h[r] = s / A[r][r];
+  }
+  return h;
+}
+
+/* ---------- Scannen ---------- */
+let stream = null, timer = null, laatsteN = -1, rr = 0;
+
+function meldStand() {
+  if (!stream) return;
+  const n = kaders.filter(k => k.zichtbaar).length;
+  if (n === laatsteN) return;
+  laatsteN = n;
+  status(n === 0 ? 'Zoek naar de foto...' : n === 1 ? 'Foto gevonden, video speelt af' : n + " foto's gevonden, " + n + " video's spelen af");
+}
+
+function speel(k) {
+  const v = k.vid;
+  v.muted = false;
+  v.play().catch(() => {
+    v.muted = true; // sommige telefoons eisen eerst een tik voor geluid
+    v.play().then(() => { $('btnGeluid').style.display = 'block'; }).catch(() => status('Een video kan niet afgespeeld worden.'));
+  });
+}
+$('btnGeluid').onclick = () => { kaders.forEach(k => { if (k.vid) k.vid.muted = false; }); $('btnGeluid').style.display = 'none'; };
+
+function toonVideo(k) { k.zichtbaar = true; k.missers = 0; k.vid.style.display = 'block'; speel(k); }
+function verbergVideo(k) {
+  if (k.vid) { k.vid.pause(); k.vid.currentTime = 0; k.vid.style.display = 'none'; }
+  k.zichtbaar = false; k.glad = null; k.missers = 0;
+}
+
+// Video vastzetten op het foto-vlak. Kleine schommelingen worden genegeerd, zodat de video rustig blijft staan.
+function plaats(k, quad, W) {
+  if (k.glad) {
+    let m = 0;
+    for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(quad[i][0] - k.glad[i][0], quad[i][1] - k.glad[i][1]));
+    if (m < DODE_ZONE) return;
+    k.glad = k.glad.map((p, i) => [p[0] + (quad[i][0] - p[0]) * GLADHEID, p[1] + (quad[i][1] - p[1]) * GLADHEID]);
+  } else k.glad = quad;
+  const s = $('cam').clientWidth / W;
+  const dst = k.glad.map(p => [p[0] * s, p[1] * s]);
+  const bh = Math.round(BOX_B * k.rh / k.rw);
+  const h = homografie([[0, 0], [BOX_B, 0], [BOX_B, bh], [0, bh]], dst);
+  if (!h) return;
+  const [a, b, c, d, e, f, g, hh] = h;
+  k.vid.style.transform = `matrix3d(${a},${d},0,${g},${b},${e},0,${hh},0,0,1,0,${c},${f},0,1)`;
+}
+
+function stap() {
+  const cam = $('cam');
+  if (!cam.videoWidth) return;
+  const W = FRAME_BREEDTE, H = Math.round(W * cam.videoHeight / cam.videoWidth);
+  const c = $('work');
+  c.width = W; c.height = H;
+  c.getContext('2d', { willReadFrequently: true }).drawImage(cam, 0, 0, W, H);
+  const rgba = cv.imread(c), gray = new cv.Mat(), kp = new cv.KeyPointVector(), desc = new cv.Mat();
+  try {
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    orbFrame.detectAndCompute(gray, leeg, kp, desc);
+    const framePts = [];
+    for (let j = 0; j < kp.size(); j++) { const p = kp.get(j).pt; framePts.push([p.x, p.y]); }
+    // Foto's die al in beeld zijn worden elk beeld gevolgd; de andere worden om beurten gecontroleerd.
+    const actief = kaders.filter(k => k.klaar && k.zichtbaar);
+    const rest = kaders.filter(k => k.klaar && !k.zichtbaar);
+    const kies = actief.slice();
+    for (let j = 0; j < Math.min(ZOEK_PER_RONDE, rest.length); j++) kies.push(rest[(rr + j) % rest.length]);
+    rr += ZOEK_PER_RONDE;
+    let maxInl = 0;
+    for (const k of kies) {
+      const r = zoek(k, framePts, desc);
+      if (r && r.inl > maxInl) maxInl = r.inl;
+      if (r && r.quad && geldig(r.quad, W, H)) {
+        k.missers = 0;
+        plaats(k, r.quad, W);
+        if (!k.zichtbaar) toonVideo(k);
+      } else if (k.zichtbaar && ++k.missers >= VERLIES_FRAMES) {
+        verbergVideo(k);
+      }
+    }
+    $('score').textContent = 'Testwaarde: ' + maxInl + ' overeenkomende punten (nodig: ' + MIN_PUNTEN + ')';
+    meldStand();
+  } finally { rgba.delete(); gray.delete(); kp.delete(); desc.delete(); }
+}
+
+function lus() {
+  if (!stream) return;
+  try {
+    stap();
+    // Nieuwe kaders die tijdens het scannen zijn toegevoegd, alsnog voorbereiden
+    const nieuwK = kaders.find(k => !k.klaar && !k.bezig && !k.fout);
+    if (nieuwK) {
+      nieuwK.bezig = true;
+      maakReferentie(nieuwK).catch(e => { nieuwK.fout = foutTekst(e); tekenOverzicht(); }).finally(() => { nieuwK.bezig = false; });
+    }
+  } catch (e) { console.error(e); }
+  timer = setTimeout(lus, 40);
+}
+
+async function startScanner() {
+  if (!kaders.length) { status('Maak eerst een kader aan.'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    status('Camera werkt alleen via een beveiligd adres (https). Zie de uitleg.'); return;
+  }
+  status('Even wachten, de scanner wordt klaargezet...');
+  try { await opencvKlaar(); }
+  catch (e) { status('Het beeldherkenning-onderdeel kon niet geladen worden. Heb je internet?'); return; }
+  if (!orbFrame) {
+    orbFrame = new cv.ORB(700); orbRef = new cv.ORB(900);
+    bf = new cv.BFMatcher(cv.NORM_HAMMING, false); leeg = new cv.Mat();
+  }
+  for (const k of kaders) {
+    if (k.klaar || k.fout || k.bezig) continue;
+    try { await maakReferentie(k); } catch (e) { k.fout = foutTekst(e); }
+  }
+  tekenOverzicht();
+  if (!kaders.some(k => k.klaar)) { status('Geen enkele foto kon gebruikt worden. Kies foto\'s met meer details.'); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+  } catch (e) {
+    status(e.name === 'NotAllowedError'
+      ? 'Camera mag niet. Geef toestemming voor de camera in je browser.'
+      : 'Camera starten lukt niet. Is de camera in gebruik door een andere app?');
+    return;
+  }
+  const cam = $('cam');
+  cam.srcObject = stream;
+  await cam.play().catch(() => {});
+  $('camBox').style.display = 'block';
+  $('btnScan').textContent = 'Stop scanner';
+  const mis = kaders.filter(k => k.fout).length;
+  status('Camera staat aan. Zoek naar de foto...' + (mis ? ' Let op: ' + mis + ' foto(\'s) kunnen niet gebruikt worden.' : ''));
+  laatsteN = 0;
+  lus();
+}
+
+function stopScanner() {
+  clearTimeout(timer); timer = null;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('cam').srcObject = null;
+  kaders.forEach(verbergVideo);
+  $('btnGeluid').style.display = 'none';
+  $('camBox').style.display = 'none';
+  $('btnScan').textContent = 'Start scanner';
+  status('Scanner is gestopt.');
+}
+
+$('btnScan').onclick = () => (stream ? stopScanner() : startScanner());
+</script>
+</body>
+</html>
